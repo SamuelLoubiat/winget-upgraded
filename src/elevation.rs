@@ -170,8 +170,17 @@ pub fn spawn_unelevated(
         let token = OwnedHandle::from_raw_handle(token);
 
         let mut primary: HANDLE = ptr::null_mut();
-        let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
-        if DuplicateTokenEx(token.as_raw_handle(), access, ptr::null(), SecurityImpersonation, TokenPrimary, &mut primary) == 0 {
+        let access =
+            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
+        if DuplicateTokenEx(
+            token.as_raw_handle(),
+            access,
+            ptr::null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        ) == 0
+        {
             return Err(last_error("DuplicateTokenEx"));
         }
         let primary = OwnedHandle::from_raw_handle(primary);
@@ -201,6 +210,8 @@ pub fn spawn_unelevated(
             return Err(last_error("CreateProcessWithTokenW"));
         }
         CloseHandle(pi.hThread);
-        Ok(UnelevatedChild { process: OwnedHandle::from_raw_handle(pi.hProcess) })
+        Ok(UnelevatedChild {
+            process: OwnedHandle::from_raw_handle(pi.hProcess),
+        })
     }
 }

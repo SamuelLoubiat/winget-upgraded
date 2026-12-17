@@ -8,8 +8,7 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{COLORREF, HWND};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush, DeleteObject,
-    GetSysColor, HBRUSH,
+    COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush, DeleteObject, GetSysColor, HBRUSH,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{
@@ -108,7 +107,11 @@ pub fn apply_title_bar(hwnd: HWND, dark: bool) {
 /// Applique le style visuel Windows (clair ou sombre) à un contrôle.
 /// `class` : "Explorer" pour les boutons, listes et barres de défilement, "CFD" pour les champs.
 pub fn apply_control(hwnd: HWND, class: &str, dark: bool) {
-    let name = if dark { format!("DarkMode_{class}") } else { class.to_string() };
+    let name = if dark {
+        format!("DarkMode_{class}")
+    } else {
+        class.to_string()
+    };
     let name = wide(&name);
     unsafe { SetWindowTheme(hwnd, name.as_ptr(), std::ptr::null()) };
 }
