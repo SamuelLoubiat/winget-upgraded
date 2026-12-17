@@ -102,6 +102,19 @@ impl Status {
     }
 }
 
+/// Mise à jour que « Tout sélectionner » ne coche pas : elle doit être choisie une à une.
+///
+/// - paquet winget « explicite » : épinglé par l'utilisateur, ou que son éditeur réserve aux
+///   mises à jour ciblées ; `winget upgrade --all` l'ignore aussi ;
+/// - mise à jour Windows facultative (souvent un pilote) : Windows ne l'installe pas de
+///   lui-même, car elle présente plus de risques.
+fn needs_explicit_choice(p: &Package) -> bool {
+    match &p.kind {
+        Kind::Winget => p.explicit,
+        Kind::WindowsUpdate { optional, .. } => *optional,
+    }
+}
+
 /// Textes des colonnes ID, Version, Disponible et Source d'une mise à jour.
 fn columns(p: &Package) -> [String; 4] {
     match &p.kind {
@@ -924,11 +937,23 @@ impl App {
                 self.populate_list();
             }
             (ID_SELECT_ALL, BN_CLICKED) => {
+                let mut skipped = 0;
                 for &i in &self.visible {
-                    let id = &self.packages[i].id;
-                    if !self.statuses.get(id).is_some_and(Status::is_done) {
-                        self.selected.insert(id.clone());
+                    let p = &self.packages[i];
+                    if self.statuses.get(&p.id).is_some_and(Status::is_done) {
+                        continue;
                     }
+                    if needs_explicit_choice(p) {
+                        skipped += 1;
+                    } else {
+                        self.selected.insert(p.id.clone());
+                    }
+                }
+                if skipped > 0 {
+                    self.append_log(&format!(
+                        "{skipped} mise(s) à jour explicite(s) ou facultative(s) non sélectionnée(s) : \
+                         cochez-les une à une pour les installer."
+                    ));
                 }
                 self.apply_checks();
                 self.update_controls();
@@ -1341,6 +1366,30 @@ pub fn run(elevated: bool, show: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn package(explicit: bool, kind: Kind) -> Package {
+        Package {
+            name: "n".into(),
+            id: "i".into(),
+            version: String::new(),
+            available: String::new(),
+            source: String::new(),
+            explicit,
+            kind,
+        }
+    }
+
+    #[test]
+    fn select_all_skips_explicit_and_optional() {
+        let wu = |optional, driver| Kind::WindowsUpdate { kb: String::new(), optional, driver };
+        assert!(!needs_explicit_choice(&package(false, Kind::Winget)));
+        assert!(needs_explicit_choice(&package(true, Kind::Winget)));
+        assert!(!needs_explicit_choice(&package(false, wu(false, false))));
+        // Pilote proposé d'office par Windows : sélectionné.
+        assert!(!needs_explicit_choice(&package(false, wu(false, true))));
+        assert!(needs_explicit_choice(&package(false, wu(true, false))));
+        assert!(needs_explicit_choice(&package(false, wu(true, true))));
+    }
 
     #[test]
     fn panic_message_reads_payload() {
