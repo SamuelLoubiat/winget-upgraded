@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.2 - 2026-12-18
+
+### Fixes
+- Load the DLLs the app depends on from System32 only, so a DLL planted next to the executable (e.g. in Downloads) can no longer be loaded with admin rights
+- Link the C runtime statically: the app now starts on Windows without the Visual C++ Redistributable
+- "Select all" no longer ticks pinned/explicit winget packages or optional Windows Updates; they can still be selected one by one
+- Read stderr concurrently with stdout, fixing a possible hang when winget or the Windows Update script writes a lot of errors
+- Keep the window responsive if a background task fails unexpectedly, instead of staying stuck on "searching" or "stop"
+
+### Documentation
+- Add a README and the MIT license
+
 ## 0.1.1 - 2026-12-18
 
 ### Fixes
