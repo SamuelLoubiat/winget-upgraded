@@ -329,12 +329,9 @@ fn run_winget(args: &[String], on_line: &mut dyn FnMut(String)) -> Result<u32, S
         .spawn()
         .map_err(|e| format!("Impossible de lancer winget : {e}"))?;
 
+    let stderr = read_in_background(child.stderr.take());
     stream_lines(child.stdout.take().expect("stdout capturé"), on_line)?;
-
-    let mut stderr = String::new();
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr);
-    }
+    let stderr = stderr.join().unwrap_or_default();
     for line in stderr.lines() {
         if is_displayable(line.trim()) {
             on_line(line.trim().to_string());
@@ -364,6 +361,21 @@ fn run_winget_unelevated(args: &[String], on_line: &mut dyn FnMut(String)) -> Re
 
     stream_lines(reader, on_line)?;
     child.wait()
+}
+
+/// Lit tout `reader` (en pratique le stderr d'un processus) dans un thread à part.
+///
+/// stdout et stderr doivent être lus en même temps : si l'on attendait la fin de stdout pour
+/// lire stderr, un processus qui remplit le tube de stderr (quelques Ko) resterait bloqué en
+/// écriture, et nous en lecture de stdout, indéfiniment.
+pub(crate) fn read_in_background(reader: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut reader) = reader {
+            let _ = reader.read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
 }
 
 /// Lit la sortie de winget en continu et transmet chaque ligne affichable à `on_line` ;
@@ -433,6 +445,33 @@ Discord Discord.Discord 1.0.9270 1.0.9271   winget\r\n";
         assert_eq!(pkgs[2].version, "< 14.0");
         assert_eq!(pkgs[3].id, "Discord.Discord");
         assert!(pkgs[3].explicit);
+    }
+
+    /// Un processus qui écrit beaucoup sur stderr ne doit pas bloquer la lecture de stdout.
+    #[test]
+    fn large_stderr_does_not_deadlock() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut child = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg("[Console]::Error.Write('x' * 200000); 'fin'")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("powershell");
+            let stderr = read_in_background(child.stderr.take());
+            let mut lines = Vec::new();
+            stream_lines(child.stdout.take().unwrap(), &mut |l| lines.push(l)).unwrap();
+            let stderr = stderr.join().unwrap();
+            child.wait().unwrap();
+            let _ = tx.send((lines, stderr.len()));
+        });
+        let (lines, stderr_len) = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("interblocage : la lecture ne s'est pas terminée");
+        assert_eq!(lines, ["fin"]);
+        assert!(stderr_len >= 200_000);
     }
 
     #[test]

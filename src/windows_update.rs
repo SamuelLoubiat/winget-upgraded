@@ -5,7 +5,6 @@
 //! ici. Les messages affichés à l'utilisateur sont rédigés côté Rust ; le script ne transmet que
 //! des données (identifiants, codes d'erreur).
 
-use std::io::Read;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -329,14 +328,13 @@ pub fn install(updates: &[Package], cancel: &Arc<AtomicBool>, mut on_event: impl
             _ => {}
         }
     };
+    // stderr est lu en parallèle de stdout, pour qu'aucun des deux tubes ne se remplisse.
+    let stderr = crate::winget::read_in_background(child.stderr.take());
     let stdout = child.stdout.take().expect("stdout capturé");
     if let Err(e) = crate::winget::stream_lines(stdout, &mut on_line) {
         on_line(format!("ERR\t00000000\t{e}"));
     }
-    let mut stderr = String::new();
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr);
-    }
+    let stderr = stderr.join().unwrap_or_default();
     let status = child.wait();
     if !status.is_ok_and(|s| s.success()) {
         // Arrêt inattendu du script : les mises à jour non traitées sont en échec.
