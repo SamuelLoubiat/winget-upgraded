@@ -21,6 +21,8 @@ It is a native Win32 application written in Rust: no runtime to install, no web 
 - **A single UAC prompt**: the app asks for administrator rights once at startup, so installers
   launched by winget do not each show their own prompt. Packages installed for the current user
   only are automatically retried without administrator rights.
+- **No endless upgrades**: like winget itself, packages whose installed version winget cannot
+  determine are not listed, since winget would offer them again after every upgrade.
 - **Respects your choices**: "Tout sélectionner" (select all) skips packages that need explicit
   targeting (pinned packages, or packages their publisher excludes from bulk upgrades) and
   optional Windows Updates; you can still tick them one by one.
@@ -65,8 +67,7 @@ Please be aware that, to run unattended, the app:
   during the background check every 6 hours) and, for the updates you choose to install,
   `--accept-package-agreements`; the licence terms (EULA) of selected Windows Updates are
   accepted as well;
-- installs packages silently (`--silent`), including those whose installed version is unknown
-  to winget (`--include-unknown`);
+- installs packages silently (`--silent`);
 - keeps running **with administrator rights** for as long as it is open, if you accepted the
   prompt.
 

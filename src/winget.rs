@@ -25,6 +25,11 @@ pub enum Kind {
 /// Un logiciel installé (ou Windows) pour lequel une mise à jour est disponible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
+    /// Identifiant unique de la mise à jour dans la liste (sélection, statut). winget peut lister
+    /// plusieurs fois le même ID (installé pour l'utilisateur et pour tous, ou depuis deux
+    /// sources) : la clé y ajoute la source, la version installée et, si tout est identique, un
+    /// numéro d'ordre. Pour Windows Update, c'est l'ID (un GUID), déjà unique.
+    pub key: String,
     pub name: String,
     pub id: String,
     pub version: String,
@@ -68,7 +73,15 @@ fn trusted_winget() -> Option<PathBuf> {
     let filters = PACKAGE_FILTER_HEAD | PACKAGE_INFORMATION_BASIC;
     let (mut count, mut len) = (0u32, 0u32);
     let names: Vec<PathBuf> = unsafe {
-        let r = FindPackagesByPackageFamily(family.as_ptr(), filters, &mut count, null_mut(), &mut len, null_mut(), null_mut());
+        let r = FindPackagesByPackageFamily(
+            family.as_ptr(),
+            filters,
+            &mut count,
+            null_mut(),
+            &mut len,
+            null_mut(),
+            null_mut(),
+        );
         if r != ERROR_INSUFFICIENT_BUFFER || count == 0 {
             return None;
         }
@@ -86,7 +99,11 @@ fn trusted_winget() -> Option<PathBuf> {
         if r != ERROR_SUCCESS {
             return None;
         }
-        names.iter().take(count as usize).filter_map(|&name| package_path(name)).collect()
+        names
+            .iter()
+            .take(count as usize)
+            .filter_map(|&name| package_path(name))
+            .collect()
     };
 
     // Un paquet enregistré en mode développeur peut se trouver n'importe où : seul le dossier
@@ -149,15 +166,18 @@ fn winget_command() -> Result<Command, String> {
     Ok(cmd)
 }
 
+/// Codes de sortie de winget qui signifient simplement « rien à mettre à jour ».
+const NO_APPLICABLE_UPGRADE: u32 = 0x8A15_002B;
+const NO_PACKAGE_FOUND: u32 = 0x8A15_0014;
+
 /// Lance `winget upgrade` et retourne la liste des paquets pouvant être mis à jour.
+///
+/// Les paquets dont winget ne connaît pas la version installée ne sont pas demandés
+/// (pas de `--include-unknown`, comme winget par défaut) : winget ne pouvant jamais les savoir à
+/// jour, ils étaient proposés à chaque recherche, même juste après leur mise à jour.
 pub fn list_upgrades() -> Result<Vec<Package>, String> {
     let output = winget_command()?
-        .args([
-            "upgrade",
-            "--include-unknown",
-            "--accept-source-agreements",
-            "--disable-interactivity",
-        ])
+        .args(["upgrade", "--accept-source-agreements", "--disable-interactivity"])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Impossible de lancer winget : {e}"))?;
@@ -165,9 +185,11 @@ pub fn list_upgrades() -> Result<Vec<Package>, String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let packages = parse_upgrade_output(&stdout);
 
-    // Sans tableau et avec un code d'erreur, on remonte le message de winget
-    // (qui peut aussi simplement indiquer qu'aucune mise à jour n'est disponible).
-    if packages.is_empty() && !output.status.success() {
+    // Sans tableau et avec un code d'erreur, on remonte le message de winget, sauf s'il
+    // signifie simplement qu'il n'y a rien à mettre à jour (par exemple quand les seuls paquets
+    // concernés sont ceux, masqués, dont la version est inconnue).
+    let code = output.status.code().unwrap_or(-1) as u32;
+    if packages.is_empty() && !output.status.success() && !matches!(code, NO_APPLICABLE_UPGRADE | NO_PACKAGE_FOUND) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if let Some(msg) = last_meaningful_line(&stdout).or_else(|| last_meaningful_line(&stderr)) {
             return Err(msg);
@@ -243,7 +265,7 @@ fn split_row(row: &str, starts: &[usize]) -> Option<Vec<String>> {
 /// Les colonnes sont, dans l'ordre : Nom, ID, Version, Disponible, Source (optionnelle).
 pub fn parse_upgrade_output(text: &str) -> Vec<Package> {
     let lines = clean_lines(text);
-    let mut packages = Vec::new();
+    let mut packages: Vec<Package> = Vec::new();
     let mut table_index = 0;
 
     let mut i = 1;
@@ -265,12 +287,19 @@ pub fn parse_upgrade_output(text: &str) -> Vec<Package> {
                 if id.is_empty() || id.contains(' ') || cells[3].is_empty() {
                     break;
                 }
+                let (version, source) = (cells[2].clone(), cells.get(4).cloned().unwrap_or_default());
+                let base = format!("{id}|{source}|{version}");
+                let twins = packages
+                    .iter()
+                    .filter(|p| p.key == base || p.key.starts_with(&format!("{base}#")))
+                    .count();
                 packages.push(Package {
+                    key: if twins == 0 { base } else { format!("{base}#{twins}") },
                     name: cells[0].clone(),
                     id,
-                    version: cells[2].clone(),
+                    version,
                     available: cells[3].clone(),
-                    source: cells.get(4).cloned().unwrap_or_default(),
+                    source,
                     explicit: table_index > 0,
                     kind: Kind::Winget,
                 });
@@ -296,7 +325,6 @@ pub fn upgrade_package(pkg: &Package, mut on_line: impl FnMut(String)) -> Result
         &pkg.id,
         "--exact",
         "--silent",
-        "--include-unknown",
         "--accept-package-agreements",
         "--accept-source-agreements",
         "--disable-interactivity",
@@ -472,6 +500,44 @@ Discord Discord.Discord 1.0.9270 1.0.9271   winget\r\n";
             .expect("interblocage : la lecture ne s'est pas terminée");
         assert_eq!(lines, ["fin"]);
         assert!(stderr_len >= 200_000);
+    }
+
+    /// La ligne finale sur les versions inconnues (sans `--include-unknown`) n'est pas un paquet.
+    #[test]
+    fn ignores_unknown_version_notice() {
+        let out = "Nom   ID           Version Disponible Source\r\n\
+                   --------------------------------------------\r\n\
+                   uv    astral-sh.uv 0.13.14 0.13.17    winget\r\n\
+                   1 mises à niveau disponibles.\r\n\
+                   1 package(s) a(ont) des numéros de version qui ne peuvent pas être déterminés. \
+                   Utilisez --include-unknown pour afficher tous les résultats.\r\n";
+        let pkgs = parse_upgrade_output(out);
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].id, "astral-sh.uv");
+    }
+
+    /// Un même ID listé deux fois donne deux lignes distinctes (clés différentes).
+    #[test]
+    fn duplicate_ids_get_distinct_keys() {
+        let out = "Nom  ID         Version Disponible Source\r\n\
+                   -----------------------------------------\r\n\
+                   App  Vendor.App 1.0     2.0        winget\r\n\
+                   App  Vendor.App 1.5     2.0        winget\r\n\
+                   App  Vendor.App 1.0     2.0        winget\r\n\
+                   App  Vendor.App 1.0     2.0        msstore\r\n";
+        let keys: Vec<String> = parse_upgrade_output(out).into_iter().map(|p| p.key).collect();
+        assert_eq!(
+            keys,
+            [
+                "Vendor.App|winget|1.0",
+                "Vendor.App|winget|1.5",
+                "Vendor.App|winget|1.0#1",
+                "Vendor.App|msstore|1.0"
+            ]
+        );
+        // Les clés restent les mêmes d'une recherche à l'autre (sélection conservée).
+        let again: Vec<String> = parse_upgrade_output(out).into_iter().map(|p| p.key).collect();
+        assert_eq!(keys, again);
     }
 
     #[test]

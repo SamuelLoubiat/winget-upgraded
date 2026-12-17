@@ -164,6 +164,7 @@ fn parse_list_output(text: &str) -> (Vec<Package>, Option<String>) {
         let f: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
         match f.as_slice() {
             ["UPD", id, kb, browse_only, kind, title] if is_update_id(id) => updates.push(Package {
+                key: id.to_string(),
                 name: title.to_string(),
                 id: id.to_string(),
                 version: String::new(),
@@ -213,7 +214,10 @@ pub fn install(updates: &[Package], cancel: &Arc<AtomicBool>, mut on_event: impl
     };
     let fail_all = |on_event: &mut dyn FnMut(Event), error: &str| {
         for u in updates {
-            on_event(Event::Failed { id: u.id.clone(), error: error.into() });
+            on_event(Event::Failed {
+                id: u.id.clone(),
+                error: error.into(),
+            });
         }
     };
 
@@ -236,7 +240,11 @@ pub fn install(updates: &[Package], cancel: &Arc<AtomicBool>, mut on_event: impl
         }
     };
 
-    let ids: Vec<&str> = updates.iter().map(|u| u.id.as_str()).filter(|id| is_update_id(id)).collect();
+    let ids: Vec<&str> = updates
+        .iter()
+        .map(|u| u.id.as_str())
+        .filter(|id| is_update_id(id))
+        .collect();
     let script = format!(
         "$ids = @({})\n$cancelEvent = '{event_name}'\n{INSTALL_SCRIPT}",
         ids.iter().map(|id| format!("'{id}'")).collect::<Vec<_>>().join(","),
@@ -284,7 +292,12 @@ pub fn install(updates: &[Package], cancel: &Arc<AtomicBool>, mut on_event: impl
                     on_event(Event::Log(format!("=== Windows Update : {} ===", name_of(id))));
                 }
                 on_event(Event::Log(
-                    if *step == "download" { "Téléchargement…" } else { "Installation…" }.into(),
+                    if *step == "download" {
+                        "Téléchargement…"
+                    } else {
+                        "Installation…"
+                    }
+                    .into(),
                 ));
             }
             ["OK", id, reboot] => {
@@ -295,7 +308,10 @@ pub fn install(updates: &[Package], cancel: &Arc<AtomicBool>, mut on_event: impl
                 } else {
                     "Installée.".into()
                 }));
-                on_event(Event::Installed { id: id.to_string(), reboot });
+                on_event(Event::Installed {
+                    id: id.to_string(),
+                    reboot,
+                });
             }
             ["FAIL", id, hex, detail] => {
                 finished.push(id.to_string());
@@ -306,13 +322,19 @@ pub fn install(updates: &[Package], cancel: &Arc<AtomicBool>, mut on_event: impl
                 };
                 let error = describe_error(hex, detail);
                 on_event(Event::Log(format!("Erreur : {error}")));
-                on_event(Event::Failed { id: id.to_string(), error });
+                on_event(Event::Failed {
+                    id: id.to_string(),
+                    error,
+                });
             }
             ["MISSING", id] => {
                 finished.push(id.to_string());
                 let error = "introuvable (déjà installée ?)".to_string();
                 on_event(Event::Log(format!("{} : {error}", name_of(id))));
-                on_event(Event::Failed { id: id.to_string(), error });
+                on_event(Event::Failed {
+                    id: id.to_string(),
+                    error,
+                });
             }
             ["CANCEL"] => on_event(Event::Log("Mises à jour Windows interrompues.".into())),
             ["ERR", hex, msg] => {
@@ -321,7 +343,10 @@ pub fn install(updates: &[Package], cancel: &Arc<AtomicBool>, mut on_event: impl
                 for u in updates {
                     if !finished.contains(&u.id) {
                         finished.push(u.id.clone());
-                        on_event(Event::Failed { id: u.id.clone(), error: error.clone() });
+                        on_event(Event::Failed {
+                            id: u.id.clone(),
+                            error: error.clone(),
+                        });
                     }
                 }
             }
@@ -338,7 +363,11 @@ pub fn install(updates: &[Package], cancel: &Arc<AtomicBool>, mut on_event: impl
     let status = child.wait();
     if !status.is_ok_and(|s| s.success()) {
         // Arrêt inattendu du script : les mises à jour non traitées sont en échec.
-        let msg = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("arrêt inattendu");
+        let msg = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("arrêt inattendu");
         on_line(format!("ERR\t00000000\t{}", msg.replace('\t', " ")));
     }
 
@@ -358,7 +387,10 @@ impl CancelEvent {
         unsafe {
             let handle = CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr());
             if handle.is_null() {
-                return Err(format!("Impossible de créer l'événement d'interruption (erreur {})", GetLastError()));
+                return Err(format!(
+                    "Impossible de créer l'événement d'interruption (erreur {})",
+                    GetLastError()
+                ));
             }
             let event = Self(OwnedHandle::from_raw_handle(handle));
             // Un objet portant déjà ce nom n'est pas le nôtre : on ne s'y fie pas.
@@ -400,7 +432,11 @@ mod tests {
         assert_eq!(ups[1].available, "1.88.4838.0");
         assert_eq!(
             ups[1].kind,
-            Kind::WindowsUpdate { kb: String::new(), optional: true, driver: true }
+            Kind::WindowsUpdate {
+                kb: String::new(),
+                optional: true,
+                driver: true
+            }
         );
     }
 
@@ -420,7 +456,9 @@ mod tests {
         let wait = || {
             let out = Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command"])
-                .arg(format!("[Threading.EventWaitHandle]::OpenExisting('{name}').WaitOne(0)"))
+                .arg(format!(
+                    "[Threading.EventWaitHandle]::OpenExisting('{name}').WaitOne(0)"
+                ))
                 .output()
                 .expect("powershell");
             String::from_utf8_lossy(&out.stdout).trim().to_string()

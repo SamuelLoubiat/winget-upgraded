@@ -5,10 +5,10 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::collections::{HashMap, HashSet};
 use std::iter::once;
 use std::mem::{size_of, zeroed};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,7 +119,11 @@ fn needs_explicit_choice(p: &Package) -> bool {
 fn columns(p: &Package) -> [String; 4] {
     match &p.kind {
         Kind::Winget => {
-            let source = if p.explicit { format!("{} (explicite)", p.source) } else { p.source.clone() };
+            let source = if p.explicit {
+                format!("{} (explicite)", p.source)
+            } else {
+                p.source.clone()
+            };
             [p.id.clone(), p.version.clone(), p.available.clone(), source]
         }
         Kind::WindowsUpdate { kb, optional, driver } => {
@@ -129,7 +133,11 @@ fn columns(p: &Package) -> [String; 4] {
                 (true, true) => "Pilote".into(),
                 (true, false) => "Windows".into(),
             };
-            let source = if *optional { format!("{} (facultative)", p.source) } else { p.source.clone() };
+            let source = if *optional {
+                format!("{} (facultative)", p.source)
+            } else {
+                p.source.clone()
+            };
             [id, String::new(), available, source]
         }
     }
@@ -140,6 +148,7 @@ enum Msg {
     /// Résultats des recherches winget et Windows Update.
     Loaded(Result<Vec<Package>, String>, Result<Vec<Package>, String>),
     Log(String),
+    /// Nouveau statut de la mise à jour de clé donnée (`Package::key`).
     Status(String, Status),
     UpgradeFinished,
 }
@@ -183,6 +192,7 @@ struct App {
     packages: Vec<Package>,
     /// Indices dans `packages` des lignes affichées (après filtrage), dans l'ordre de la liste.
     visible: Vec<usize>,
+    /// Clés (`Package::key`) des mises à jour cochées, et statut de chacune.
     selected: HashSet<String>,
     statuses: HashMap<String, Status>,
     filter: String,
@@ -190,6 +200,8 @@ struct App {
     loading: bool,
     load_message: Option<String>,
     upgrading: bool,
+    /// Une recherche demandée pendant les mises à jour, à lancer dès qu'elles sont terminées.
+    refresh_pending: bool,
     cancel: Arc<AtomicBool>,
     elevated: bool,
     theme: Theme,
@@ -236,14 +248,7 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-unsafe fn create_child(
-    parent: HWND,
-    class: &str,
-    text: &str,
-    style: u32,
-    ex_style: u32,
-    id: i32,
-) -> HWND {
+unsafe fn create_child(parent: HWND, class: &str, text: &str, style: u32, ex_style: u32, id: i32) -> HWND {
     let (class, text) = (wide(class), wide(text));
     unsafe {
         CreateWindowExW(
@@ -319,14 +324,7 @@ impl App {
                     ID_FILTER,
                 ),
                 select_all: create_child(hwnd, "BUTTON", "Tout sélectionner", tabstop, 0, ID_SELECT_ALL),
-                select_none: create_child(
-                    hwnd,
-                    "BUTTON",
-                    "Tout désélectionner",
-                    tabstop,
-                    0,
-                    ID_SELECT_NONE,
-                ),
+                select_none: create_child(hwnd, "BUTTON", "Tout désélectionner", tabstop, 0, ID_SELECT_NONE),
                 upgrade: create_child(
                     hwnd,
                     "BUTTON",
@@ -345,14 +343,7 @@ impl App {
                     0,
                     ID_BANNER,
                 ),
-                elevate: create_child(
-                    hwnd,
-                    "BUTTON",
-                    "Relancer en administrateur",
-                    tabstop,
-                    0,
-                    ID_ELEVATE,
-                ),
+                elevate: create_child(hwnd, "BUTTON", "Relancer en administrateur", tabstop, 0, ID_ELEVATE),
                 status: create_child(hwnd, "STATIC", "", SS_CENTERIMAGE | SS_ENDELLIPSIS, 0, ID_STATUS),
                 list: create_child(
                     hwnd,
@@ -366,9 +357,7 @@ impl App {
                     hwnd,
                     "EDIT",
                     "",
-                    tabstop
-                        | WS_VSCROLL
-                        | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+                    tabstop | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
                     WS_EX_CLIENTEDGE,
                     ID_LOG,
                 ),
@@ -431,6 +420,7 @@ impl App {
             loading: false,
             load_message: None,
             upgrading: false,
+            refresh_pending: false,
             cancel: Arc::new(AtomicBool::new(false)),
             elevated,
         };
@@ -597,9 +587,16 @@ impl App {
 
     /// Relance la recherche des mises à jour en arrière-plan.
     fn refresh(&mut self) {
-        if self.loading || self.upgrading {
+        // Pendant les mises à jour, la recherche (en pratique celle du minuteur, les autres
+        // commandes étant désactivées) est reportée à leur fin, au lieu d'attendre 6 heures.
+        if self.upgrading {
+            self.refresh_pending = true;
             return;
         }
+        if self.loading {
+            return;
+        }
+        self.refresh_pending = false;
         self.loading = true;
         self.load_message = None;
         self.update_controls();
@@ -624,7 +621,7 @@ impl App {
         let to_upgrade: Vec<Package> = self
             .packages
             .iter()
-            .filter(|p| self.selected.contains(&p.id))
+            .filter(|p| self.selected.contains(&p.key))
             .cloned()
             .collect();
         if to_upgrade.is_empty() || self.upgrading || self.loading {
@@ -633,7 +630,7 @@ impl App {
         self.upgrading = true;
         self.cancel.store(false, Ordering::SeqCst);
         for p in &to_upgrade {
-            self.set_status(&p.id, Status::Pending);
+            self.set_status(&p.key, Status::Pending);
         }
         self.update_controls();
 
@@ -650,7 +647,7 @@ impl App {
                         send(Msg::Log("Mises à jour interrompues.".into()));
                         break;
                     }
-                    send(Msg::Status(pkg.id.clone(), Status::Running));
+                    send(Msg::Status(pkg.key.clone(), Status::Running));
                     send(Msg::Log(format!(
                         "=== {} ({}) : {} → {} ===",
                         pkg.name, pkg.id, pkg.version, pkg.available
@@ -662,7 +659,7 @@ impl App {
                             Status::Failed(e)
                         }
                     };
-                    send(Msg::Status(pkg.id.clone(), status));
+                    send(Msg::Status(pkg.key.clone(), status));
                 }
                 if !windows.is_empty() && !cancel.load(Ordering::SeqCst) {
                     windows_update::install(&windows, &cancel, |event| match event {
@@ -670,7 +667,11 @@ impl App {
                         windows_update::Event::Running(id) => send(Msg::Status(id, Status::Running)),
                         windows_update::Event::Installed { id, reboot } => send(Msg::Status(
                             id,
-                            if reboot { Status::RebootRequired } else { Status::Success },
+                            if reboot {
+                                Status::RebootRequired
+                            } else {
+                                Status::Success
+                            },
                         )),
                         windows_update::Event::Failed { id, error } => send(Msg::Status(id, Status::Failed(error))),
                     });
@@ -711,12 +712,12 @@ impl App {
                     match result {
                         Ok(packages) => {
                             // On conserve la sélection des paquets toujours présents.
-                            let ids: HashSet<&str> = packages.iter().map(|p| p.id.as_str()).collect();
-                            self.selected.retain(|id| ids.contains(id.as_str()));
+                            let keys: HashSet<&str> = packages.iter().map(|p| p.key.as_str()).collect();
+                            self.selected.retain(|key| keys.contains(key.as_str()));
                             // Notification seulement pour les mises à jour pas encore signalées.
                             let new = packages
                                 .iter()
-                                .filter(|p| !self.packages.iter().any(|old| old.id == p.id))
+                                .filter(|p| !self.packages.iter().any(|old| old.key == p.key))
                                 .count();
                             if new > 0 && !self.is_visible() {
                                 tray::notify(
@@ -772,10 +773,16 @@ impl App {
                     }
                     let ok = self.statuses.values().filter(|s| s.is_done()).count();
                     let reboot = self.statuses.values().any(|s| *s == Status::RebootRequired);
-                    let ko = self.statuses.values().filter(|s| matches!(s, Status::Failed(_))).count();
+                    let ko = self
+                        .statuses
+                        .values()
+                        .filter(|s| matches!(s, Status::Failed(_)))
+                        .count();
                     self.append_log(&format!("Terminé : {ok} réussie(s), {ko} en échec."));
                     if reboot {
-                        self.append_log("Un redémarrage est nécessaire pour terminer l'installation des mises à jour Windows.");
+                        self.append_log(
+                            "Un redémarrage est nécessaire pour terminer l'installation des mises à jour Windows.",
+                        );
                     }
                     if !self.is_visible() {
                         let restart = if reboot { " Redémarrage nécessaire." } else { "" };
@@ -787,6 +794,9 @@ impl App {
                     } else if reboot {
                         // Traité hors de `with_app` : la boîte de dialogue fait tourner une boucle de messages.
                         unsafe { PostMessageW(self.hwnd, WM_APP_REBOOT, 0, 0) };
+                    }
+                    if self.refresh_pending {
+                        self.refresh();
                     }
                 }
             }
@@ -823,13 +833,18 @@ impl App {
                 };
                 SendMessageW(list, LVM_INSERTITEMW, 0, &item as *const _ as LPARAM);
                 let [id, version, available, source] = columns(p);
-                let status = self.statuses.get(&p.id).map(Status::text).unwrap_or_default();
+                let status = self.statuses.get(&p.key).map(Status::text).unwrap_or_default();
                 for (col, text) in [(1, &id), (2, &version), (3, &available), (4, &source), (5, &status)] {
                     set_cell(list, row, col, text);
                 }
             }
             for col in 0..COLUMNS.len() as i32 - 1 {
-                SendMessageW(list, LVM_SETCOLUMNWIDTH, col as WPARAM, LVSCW_AUTOSIZE_USEHEADER as LPARAM);
+                SendMessageW(
+                    list,
+                    LVM_SETCOLUMNWIDTH,
+                    col as WPARAM,
+                    LVSCW_AUTOSIZE_USEHEADER as LPARAM,
+                );
             }
         }
         self.fit_status_column();
@@ -844,7 +859,7 @@ impl App {
     /// Synchronise les cases à cocher de la liste avec `selected`.
     fn apply_checks(&self) {
         for (row, &i) in self.visible.iter().enumerate() {
-            let checked = self.selected.contains(&self.packages[i].id);
+            let checked = self.selected.contains(&self.packages[i].key);
             let item = LVITEMW {
                 stateMask: LVIS_STATEIMAGEMASK,
                 state: if checked { 2 << 12 } else { 1 << 12 },
@@ -854,8 +869,9 @@ impl App {
         }
     }
 
-    fn row_of(&self, id: &str) -> Option<usize> {
-        self.visible.iter().position(|&i| self.packages[i].id == id)
+    /// Ligne de la liste affichant la mise à jour de clé `key`.
+    fn row_of(&self, key: &str) -> Option<usize> {
+        self.visible.iter().position(|&i| self.packages[i].key == key)
     }
 
     fn set_row_text(&self, id: &str, col: i32, text: &str) {
@@ -940,13 +956,13 @@ impl App {
                 let mut skipped = 0;
                 for &i in &self.visible {
                     let p = &self.packages[i];
-                    if self.statuses.get(&p.id).is_some_and(Status::is_done) {
+                    if self.statuses.get(&p.key).is_some_and(Status::is_done) {
                         continue;
                     }
                     if needs_explicit_choice(p) {
                         skipped += 1;
                     } else {
-                        self.selected.insert(p.id.clone());
+                        self.selected.insert(p.key.clone());
                     }
                 }
                 if skipped > 0 {
@@ -991,7 +1007,7 @@ impl App {
                 if check_changed(nm)
                     && let Some(&i) = self.visible.get(nm.iItem as usize)
                 {
-                    let id = self.packages[i].id.clone();
+                    let id = self.packages[i].key.clone();
                     if (nm.uNewState & LVIS_STATEIMAGEMASK) >> 12 == 2 {
                         self.selected.insert(id);
                     } else {
@@ -1022,7 +1038,7 @@ impl App {
                     COL_STATUS => self
                         .visible
                         .get(row)
-                        .and_then(|&i| self.statuses.get(&self.packages[i].id))
+                        .and_then(|&i| self.statuses.get(&self.packages[i].key))
                         .map_or(default, |s| s.color(&self.theme)),
                     _ => default,
                 };
@@ -1037,7 +1053,12 @@ impl App {
         self.apply_fonts();
         for col in 0..COLUMNS.len() as i32 - 1 {
             unsafe {
-                SendMessageW(self.c.list, LVM_SETCOLUMNWIDTH, col as WPARAM, LVSCW_AUTOSIZE_USEHEADER as LPARAM)
+                SendMessageW(
+                    self.c.list,
+                    LVM_SETCOLUMNWIDTH,
+                    col as WPARAM,
+                    LVSCW_AUTOSIZE_USEHEADER as LPARAM,
+                )
             };
         }
     }
@@ -1067,7 +1088,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-                mmi.ptMinTrackSize = POINT { x: 760 * dpi / 96, y: 420 * dpi / 96 };
+                mmi.ptMinTrackSize = POINT {
+                    x: 760 * dpi / 96,
+                    y: 420 * dpi / 96,
+                };
                 0
             }
             WM_COMMAND => {
@@ -1088,7 +1112,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                         Err(elevation::RelaunchError::Cancelled) => {}
                         Err(elevation::RelaunchError::Other(e)) => {
-                            message_box(hwnd, &format!("Impossible de relancer en administrateur : {e}"), MB_ICONERROR | MB_OK);
+                            message_box(
+                                hwnd,
+                                &format!("Impossible de relancer en administrateur : {e}"),
+                                MB_ICONERROR | MB_OK,
+                            );
                         }
                     }
                 } else {
@@ -1126,8 +1154,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     || (lparam != 0 && {
                         let ptr = lparam as *const u16;
                         let len = (0..).take_while(|&i| *ptr.add(i) != 0).count();
-                        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-                            == "ImmersiveColorScheme"
+                        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)) == "ImmersiveColorScheme"
                     });
                 if relevant {
                     with_app(|a| a.apply_theme());
@@ -1229,8 +1256,70 @@ fn quit(hwnd: HWND) {
 
 /// Argument pour afficher la fenêtre dès le démarrage (sinon l'application démarre cachée).
 pub const SHOW_ARG: &str = "--show";
-/// Argument pour ne pas déléguer à une instance déjà lancée (relance en administrateur).
+/// Argument de la relance en administrateur : ne pas déléguer à l'instance déjà lancée, mais
+/// attendre qu'elle se ferme et libère le verrou d'instance.
 pub const REPLACE_ARG: &str = "--replace";
+
+/// Nom du mutex qui garantit une seule instance par session Windows.
+const INSTANCE_MUTEX: &str = r"Local\WingetUpgraded-Instance";
+
+/// Verrou d'instance unique, libéré à la fermeture de l'application.
+///
+/// `FindWindowW` seul ne suffit pas : deux lancements rapprochés ne trouvent ni l'un ni l'autre
+/// de fenêtre (elle n'est pas encore créée) et démarraient tous les deux.
+pub struct InstanceLock(Option<std::os::windows::io::OwnedHandle>);
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if let Some(mutex) = &self.0 {
+            use std::os::windows::io::AsRawHandle;
+            unsafe { windows_sys::Win32::System::Threading::ReleaseMutex(mutex.as_raw_handle()) };
+        }
+    }
+}
+
+/// Prend le verrou d'instance unique, en attendant au plus `wait_ms` millisecondes.
+/// Renvoie `None` si une autre instance le détient.
+pub fn acquire_instance(wait_ms: u32) -> Option<InstanceLock> {
+    acquire_named(INSTANCE_MUTEX, wait_ms)
+}
+
+fn acquire_named(name: &str, wait_ms: u32) -> Option<InstanceLock> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+    let name = wide(name);
+    unsafe {
+        let handle = CreateMutexW(null(), 0, name.as_ptr());
+        if handle.is_null() {
+            // Accès refusé : le mutex a été créé par une instance administrateur, qui tourne donc.
+            // Autre erreur : on ne bloque pas le démarrage pour autant.
+            return (GetLastError() != ERROR_ACCESS_DENIED).then_some(InstanceLock(None));
+        }
+        let mutex = OwnedHandle::from_raw_handle(handle);
+        // WAIT_ABANDONED : l'instance précédente s'est arrêtée sans le libérer ; il est à nous.
+        match WaitForSingleObject(mutex.as_raw_handle(), wait_ms) {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Some(InstanceLock(Some(mutex))),
+            _ => None,
+        }
+    }
+}
+
+/// Une autre instance détient le verrou : affiche sa fenêtre. Elle peut être en train de
+/// démarrer, on lui laisse donc quelques secondes pour créer sa fenêtre.
+pub fn show_existing_instance() {
+    for _ in 0..50 {
+        if activate_existing() {
+            return;
+        }
+        thread::sleep(std::time::Duration::from_millis(100));
+    }
+    message_box(
+        null_mut(),
+        "Winget Upgraded est déjà en cours d'exécution.",
+        MB_ICONINFORMATION | MB_OK,
+    );
+}
 
 /// Si une instance tourne déjà, lui demande d'afficher sa fenêtre et renvoie `true`.
 pub fn activate_existing() -> bool {
@@ -1369,6 +1458,7 @@ mod tests {
 
     fn package(explicit: bool, kind: Kind) -> Package {
         Package {
+            key: "i".into(),
             name: "n".into(),
             id: "i".into(),
             version: String::new(),
@@ -1381,7 +1471,11 @@ mod tests {
 
     #[test]
     fn select_all_skips_explicit_and_optional() {
-        let wu = |optional, driver| Kind::WindowsUpdate { kb: String::new(), optional, driver };
+        let wu = |optional, driver| Kind::WindowsUpdate {
+            kb: String::new(),
+            optional,
+            driver,
+        };
         assert!(!needs_explicit_choice(&package(false, Kind::Winget)));
         assert!(needs_explicit_choice(&package(true, Kind::Winget)));
         assert!(!needs_explicit_choice(&package(false, wu(false, false))));
@@ -1389,6 +1483,33 @@ mod tests {
         assert!(!needs_explicit_choice(&package(false, wu(false, true))));
         assert!(needs_explicit_choice(&package(false, wu(true, false))));
         assert!(needs_explicit_choice(&package(false, wu(true, true))));
+    }
+
+    /// Le verrou n'est accordé qu'à une instance à la fois, puis de nouveau une fois libéré.
+    /// (Chaque essai a lieu dans son propre thread : un mutex est réentrant pour son détenteur.)
+    #[test]
+    fn instance_lock_is_exclusive() {
+        let name = format!(r"Local\WingetUpgraded-TestLock-{}", std::process::id());
+        let try_lock = |wait_ms| {
+            let name = name.clone();
+            thread::spawn(move || acquire_named(&name, wait_ms).is_some())
+                .join()
+                .unwrap()
+        };
+        let first = acquire_named(&name, 0).expect("premier verrou");
+        assert!(!try_lock(0), "une seconde instance ne doit pas obtenir le verrou");
+        drop(first);
+        assert!(try_lock(0), "le verrou doit être de nouveau libre");
+
+        // Avec attente (`--replace`) : obtenu dès que l'instance précédente le libère.
+        let first = acquire_named(&name, 0).unwrap();
+        let waiter = {
+            let name = name.clone();
+            thread::spawn(move || acquire_named(&name, 5_000).is_some())
+        };
+        thread::sleep(std::time::Duration::from_millis(300));
+        drop(first);
+        assert!(waiter.join().unwrap());
     }
 
     #[test]
