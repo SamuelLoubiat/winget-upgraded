@@ -2,6 +2,7 @@
 name = "winget-upgraded"
 version = "0.1.2"
 edition = "2024"
+rust-version = "1.88"
 description = "Lightweight Windows tray app to review and install winget upgrades and Windows Updates"
 license = "MIT"
 repository = "https://github.com/SamuelLoubiat/winget-upgraded"

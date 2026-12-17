@@ -1,0 +1,6 @@
+# Fins de ligne LF partout, quel que soit le réglage core.autocrlf de chacun.
+* text=auto eol=lf
+
+# Binaires : jamais convertis.
+*.ico binary
+*.png binary
