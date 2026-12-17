@@ -1,0 +1,6 @@
+# Runtime C intégré à l'exécutable : VCRUNTIME140.dll n'est plus nécessaire.
+# - l'application démarre sur un Windows sans « Visual C++ Redistributable » ;
+# - cette DLL ne peut plus être chargée depuis le dossier de l'exécutable (Téléchargements),
+#   alors que l'application tourne avec les droits administrateur.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
