@@ -3,7 +3,9 @@
 //! L'interface utilise les contrôles standards de Windows (ListView, boutons, zones de texte),
 //! dessinés par le système sans GPU, ce qui la rend très légère en mémoire.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::collections::{HashMap, HashSet};
 use std::iter::once;
 use std::mem::{size_of, zeroed};
@@ -131,6 +133,15 @@ enum Msg {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(once(0)).collect()
+}
+
+/// Texte d'une panique rattrapée (le message passé à `panic!`, s'il y en a un).
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panique inconnue".into())
 }
 
 struct Controls {
@@ -583,8 +594,13 @@ impl App {
         thread::spawn(move || {
             // Les deux recherches en parallèle : Windows Update est souvent la plus lente.
             let wu = thread::spawn(windows_update::list_updates);
-            let wg = winget::list_upgrades();
-            let wu = wu.join().unwrap_or_else(|_| Err("la recherche a échoué".into()));
+            // Le résultat doit toujours parvenir à l'interface, même en cas de panique :
+            // sinon elle resterait bloquée sur « Recherche des mises à jour… ».
+            let wg = catch_unwind(AssertUnwindSafe(winget::list_upgrades))
+                .unwrap_or_else(|p| Err(format!("erreur interne : {}", panic_message(&*p))));
+            let wu = wu
+                .join()
+                .unwrap_or_else(|p| Err(format!("erreur interne : {}", panic_message(&*p))));
             send(Msg::Loaded(wg, wu));
         });
     }
@@ -613,35 +629,42 @@ impl App {
         let send = self.post();
         let cancel = self.cancel.clone();
         thread::spawn(move || {
-            for pkg in to_upgrade {
-                if cancel.load(Ordering::SeqCst) {
-                    send(Msg::Log("Mises à jour interrompues.".into()));
-                    break;
-                }
-                send(Msg::Status(pkg.id.clone(), Status::Running));
-                send(Msg::Log(format!(
-                    "=== {} ({}) : {} → {} ===",
-                    pkg.name, pkg.id, pkg.version, pkg.available
-                )));
-                let status = match winget::upgrade_package(&pkg, |line| send(Msg::Log(line))) {
-                    Ok(()) => Status::Success,
-                    Err(e) => {
-                        send(Msg::Log(format!("Erreur : {e}")));
-                        Status::Failed(e)
+            // `UpgradeFinished` doit toujours être envoyé, même en cas de panique : sinon
+            // l'interface resterait indéfiniment en mode « mises à jour en cours ».
+            let run = catch_unwind(AssertUnwindSafe(|| {
+                for pkg in to_upgrade {
+                    if cancel.load(Ordering::SeqCst) {
+                        send(Msg::Log("Mises à jour interrompues.".into()));
+                        break;
                     }
-                };
-                send(Msg::Status(pkg.id.clone(), status));
-            }
-            if !windows.is_empty() && !cancel.load(Ordering::SeqCst) {
-                windows_update::install(&windows, &cancel, |event| match event {
-                    windows_update::Event::Log(line) => send(Msg::Log(line)),
-                    windows_update::Event::Running(id) => send(Msg::Status(id, Status::Running)),
-                    windows_update::Event::Installed { id, reboot } => send(Msg::Status(
-                        id,
-                        if reboot { Status::RebootRequired } else { Status::Success },
-                    )),
-                    windows_update::Event::Failed { id, error } => send(Msg::Status(id, Status::Failed(error))),
-                });
+                    send(Msg::Status(pkg.id.clone(), Status::Running));
+                    send(Msg::Log(format!(
+                        "=== {} ({}) : {} → {} ===",
+                        pkg.name, pkg.id, pkg.version, pkg.available
+                    )));
+                    let status = match winget::upgrade_package(&pkg, |line| send(Msg::Log(line))) {
+                        Ok(()) => Status::Success,
+                        Err(e) => {
+                            send(Msg::Log(format!("Erreur : {e}")));
+                            Status::Failed(e)
+                        }
+                    };
+                    send(Msg::Status(pkg.id.clone(), status));
+                }
+                if !windows.is_empty() && !cancel.load(Ordering::SeqCst) {
+                    windows_update::install(&windows, &cancel, |event| match event {
+                        windows_update::Event::Log(line) => send(Msg::Log(line)),
+                        windows_update::Event::Running(id) => send(Msg::Status(id, Status::Running)),
+                        windows_update::Event::Installed { id, reboot } => send(Msg::Status(
+                            id,
+                            if reboot { Status::RebootRequired } else { Status::Success },
+                        )),
+                        windows_update::Event::Failed { id, error } => send(Msg::Status(id, Status::Failed(error))),
+                    });
+                }
+            }));
+            if let Err(p) = run {
+                send(Msg::Log(format!("Erreur interne : {}", panic_message(&*p))));
             }
             send(Msg::UpgradeFinished);
         });
@@ -722,6 +745,17 @@ impl App {
                     for id in pending {
                         self.statuses.remove(&id);
                         self.set_row_text(&id, COL_STATUS, "");
+                    }
+                    // Une mise à jour encore « en cours » à ce stade a été interrompue (erreur
+                    // interne) : on ne la laisse pas affichée comme toujours active.
+                    let running: Vec<String> = self
+                        .statuses
+                        .iter()
+                        .filter(|(_, s)| **s == Status::Running)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for id in running {
+                        self.set_status(&id, Status::Failed("interrompue".into()));
                     }
                     let ok = self.statuses.values().filter(|s| s.is_done()).count();
                     let reboot = self.statuses.values().any(|s| *s == Status::RebootRequired);
@@ -1302,4 +1336,19 @@ pub fn run(elevated: bool, show: bool) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_message_reads_payload() {
+        let p = catch_unwind(|| panic!("boum")).unwrap_err();
+        assert_eq!(panic_message(&*p), "boum");
+        let p = catch_unwind(|| panic!("code {}", 42)).unwrap_err();
+        assert_eq!(panic_message(&*p), "code 42");
+        let p = catch_unwind(|| std::panic::panic_any(7)).unwrap_err();
+        assert_eq!(panic_message(&*p), "panique inconnue");
+    }
 }
