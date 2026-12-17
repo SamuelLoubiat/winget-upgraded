@@ -1,7 +1,9 @@
 //! Interaction avec `winget` : récupération des mises à jour disponibles et exécution des mises à jour.
 
 use std::io::{BufReader, Read};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::ptr::null_mut;
 
 use unicode_width::UnicodeWidthChar;
 
@@ -33,21 +35,123 @@ pub struct Package {
     pub kind: Kind,
 }
 
+/// Famille du paquet « App Installer » de Microsoft, qui fournit winget.
+const APP_INSTALLER_FAMILY: &str = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe";
+
+/// Chemin de `winget.exe` à exécuter.
+///
+/// L'application tourne en administrateur : on ne cherche surtout pas `winget` dans le dossier
+/// de l'exécutable, le PATH ou l'alias de `%LOCALAPPDATA%\Microsoft\WindowsApps`, tous modifiables
+/// sans droits administrateur. On prend le `winget.exe` du paquet App Installer installé, dans
+/// `Program Files\WindowsApps` (protégé). Le chemin n'est pas mis en cache : il change à chaque
+/// mise à jour d'App Installer.
+/// Sans droits administrateur, rien n'est à protéger : à défaut, on se rabat sur le PATH.
+fn winget_exe() -> Result<PathBuf, String> {
+    if let Some(exe) = trusted_winget() {
+        return Ok(exe);
+    }
+    if crate::elevation::is_elevated() {
+        Err("winget introuvable : le paquet « App Installer » de Microsoft n'est pas installé".into())
+    } else {
+        Ok(PathBuf::from("winget.exe"))
+    }
+}
+
+/// `winget.exe` du paquet App Installer, s'il est installé dans `Program Files\WindowsApps`.
+fn trusted_winget() -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    use windows_sys::Win32::Storage::Packaging::Appx::{
+        FindPackagesByPackageFamily, PACKAGE_FILTER_HEAD, PACKAGE_INFORMATION_BASIC,
+    };
+
+    let family = wide(APP_INSTALLER_FAMILY);
+    let filters = PACKAGE_FILTER_HEAD | PACKAGE_INFORMATION_BASIC;
+    let (mut count, mut len) = (0u32, 0u32);
+    let names: Vec<PathBuf> = unsafe {
+        let r = FindPackagesByPackageFamily(family.as_ptr(), filters, &mut count, null_mut(), &mut len, null_mut(), null_mut());
+        if r != ERROR_INSUFFICIENT_BUFFER || count == 0 {
+            return None;
+        }
+        let mut names = vec![null_mut(); count as usize];
+        let mut buf = vec![0u16; len as usize];
+        let r = FindPackagesByPackageFamily(
+            family.as_ptr(),
+            filters,
+            &mut count,
+            names.as_mut_ptr(),
+            &mut len,
+            buf.as_mut_ptr(),
+            null_mut(),
+        );
+        if r != ERROR_SUCCESS {
+            return None;
+        }
+        names.iter().take(count as usize).filter_map(|&name| package_path(name)).collect()
+    };
+
+    // Un paquet enregistré en mode développeur peut se trouver n'importe où : seul le dossier
+    // protégé des paquets installés est accepté.
+    let root = format!("{}\\windowsapps\\", program_files()?.to_string_lossy().to_lowercase());
+    names
+        .into_iter()
+        .map(|dir| dir.join("winget.exe"))
+        .find(|exe| exe.to_string_lossy().to_lowercase().starts_with(&root) && exe.is_file())
+}
+
+/// Dossier d'installation d'un paquet, à partir de son nom complet.
+unsafe fn package_path(full_name: *const u16) -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+    use windows_sys::Win32::Storage::Packaging::Appx::GetPackagePathByFullName;
+
+    let mut len = 0u32;
+    unsafe {
+        if GetPackagePathByFullName(full_name, &mut len, null_mut()) != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        if GetPackagePathByFullName(full_name, &mut len, buf.as_mut_ptr()) != ERROR_SUCCESS {
+            return None;
+        }
+        Some(from_wide(&buf))
+    }
+}
+
+/// `Program Files`, lu dans la configuration de Windows (et non dans les variables
+/// d'environnement, que l'utilisateur peut redéfinir).
+fn program_files() -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Shell::{CSIDL_PROGRAM_FILES, SHGetFolderPathW};
+
+    let mut buf = [0u16; 260];
+    let hr = unsafe { SHGetFolderPathW(null_mut(), CSIDL_PROGRAM_FILES as i32, null_mut(), 0, buf.as_mut_ptr()) };
+    (hr == 0).then(|| from_wide(&buf))
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Chaîne UTF-16 terminée par un zéro vers un chemin.
+fn from_wide(buf: &[u16]) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]))
+}
+
 /// Crée une commande `winget` qui n'ouvre pas de fenêtre console.
-fn winget_command() -> Command {
-    let mut cmd = Command::new("winget");
+fn winget_command() -> Result<Command, String> {
+    let mut cmd = Command::new(winget_exe()?);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd
+    Ok(cmd)
 }
 
 /// Lance `winget upgrade` et retourne la liste des paquets pouvant être mis à jour.
 pub fn list_upgrades() -> Result<Vec<Package>, String> {
-    let output = winget_command()
+    let output = winget_command()?
         .args([
             "upgrade",
             "--include-unknown",
@@ -217,7 +321,7 @@ pub fn upgrade_package(pkg: &Package, mut on_line: impl FnMut(String)) -> Result
 
 /// Lance winget avec les droits de l'application et retourne son code de sortie.
 fn run_winget(args: &[String], on_line: &mut dyn FnMut(String)) -> Result<u32, String> {
-    let mut child = winget_command()
+    let mut child = winget_command()?
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -246,7 +350,7 @@ fn run_winget(args: &[String], on_line: &mut dyn FnMut(String)) -> Result<u32, S
 fn run_winget_unelevated(args: &[String], on_line: &mut dyn FnMut(String)) -> Result<u32, String> {
     let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
     let nul = std::fs::File::open("NUL").map_err(|e| e.to_string())?;
-    let command_line = std::iter::once(winget_path())
+    let command_line = std::iter::once(winget_exe()?.to_string_lossy().into_owned())
         .chain(args.iter().cloned())
         .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a })
         .collect::<Vec<_>>()
@@ -260,15 +364,6 @@ fn run_winget_unelevated(args: &[String], on_line: &mut dyn FnMut(String)) -> Re
 
     stream_lines(reader, on_line)?;
     child.wait()
-}
-
-/// Chemin complet de winget (alias d'exécution d'application), à défaut son simple nom.
-fn winget_path() -> String {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|d| std::path::Path::new(&d).join(r"Microsoft\WindowsApps\winget.exe"))
-        .filter(|p| p.exists())
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "winget.exe".into())
 }
 
 /// Lit la sortie de winget en continu et transmet chaque ligne affichable à `on_line` ;
@@ -343,6 +438,17 @@ Discord Discord.Discord 1.0.9270 1.0.9271   winget\r\n";
     #[test]
     fn empty_output() {
         assert!(parse_upgrade_output("Aucun package installé ne correspond.\r\n").is_empty());
+    }
+
+    /// Test sur la machine réelle (App Installer installé) : `cargo test -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_trusted_winget() {
+        let exe = trusted_winget().expect("winget.exe du paquet App Installer");
+        println!("{}", exe.display());
+        let out = Command::new(&exe).arg("--version").output().expect("winget --version");
+        assert!(out.status.success());
+        println!("{}", String::from_utf8_lossy(&out.stdout).trim());
     }
 
     /// Test sur la machine réelle : `cargo test -- --ignored --nocapture`.

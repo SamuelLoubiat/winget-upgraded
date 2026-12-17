@@ -6,6 +6,7 @@
 //! des données (identifiants, codes d'erreur).
 
 use std::io::Read;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,10 +39,11 @@ foreach ($u in $result.Updates) {
 "#;
 
 const INSTALL_SCRIPT: &str = r#"
+$cancel = [Threading.EventWaitHandle]::OpenExisting($cancelEvent)
 $byId = @{}
 foreach ($u in $result.Updates) { $byId[$u.Identity.UpdateID] = $u }
 foreach ($id in $ids) {
-    if (Test-Path -LiteralPath $cancelFile) { 'CANCEL'; break }
+    if ($cancel.WaitOne(0)) { 'CANCEL'; break }
     $u = $byId[$id]
     if (-not $u) { "MISSING`t$id"; continue }
     try {
@@ -75,18 +77,14 @@ foreach ($id in $ids) {
 "#;
 
 /// Crée une commande PowerShell (sans fenêtre console) exécutant `script`.
-fn powershell(script: &str) -> Command {
+fn powershell(script: &str) -> Result<Command, String> {
     let script = format!("{}{script}", PRELUDE.replace("__CRITERIA__", SEARCH_CRITERIA));
     // -EncodedCommand : le script est transmis tel quel (UTF-16LE en base64), sans souci
     // de guillemets ni d'accents.
     let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
 
-    // Chemin complet : l'application tourne en administrateur, on ne se fie pas au PATH.
-    let exe = std::env::var_os("SystemRoot")
-        .map(|root| std::path::Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-        .filter(|p| p.exists())
-        .map(|p| p.into_os_string())
-        .unwrap_or_else(|| "powershell.exe".into());
+    let exe = crate::elevation::system_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+        .map_err(|e| format!("PowerShell introuvable ({e})"))?;
     let mut cmd = Command::new(exe);
     cmd.args([
         "-NoProfile",
@@ -103,7 +101,7 @@ fn powershell(script: &str) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd.stdin(Stdio::null());
-    cmd
+    Ok(cmd)
 }
 
 fn base64(data: &[u8]) -> String {
@@ -144,7 +142,7 @@ fn describe_error(hex: &str, fallback: &str) -> String {
 /// Recherche les mises à jour Windows disponibles. Peut prendre de quelques secondes
 /// à quelques minutes (interrogation des serveurs de Microsoft).
 pub fn list_updates() -> Result<Vec<Package>, String> {
-    let output = powershell(LIST_SCRIPT)
+    let output = powershell(LIST_SCRIPT)?
         .output()
         .map_err(|e| format!("Impossible de lancer PowerShell : {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -226,32 +224,47 @@ pub fn install(updates: &[Package], cancel: &Arc<AtomicBool>, mut on_event: impl
         return;
     }
 
-    let ids: Vec<&str> = updates.iter().map(|u| u.id.as_str()).filter(|id| is_update_id(id)).collect();
-    let cancel_file = std::env::temp_dir().join(format!("winget-upgraded-wu-cancel-{}", std::process::id()));
-    let _ = std::fs::remove_file(&cancel_file);
-    let script = format!(
-        "$ids = @({})\n$cancelFile = '{}'\n{INSTALL_SCRIPT}",
-        ids.iter().map(|id| format!("'{id}'")).collect::<Vec<_>>().join(","),
-        cancel_file.to_string_lossy().replace('\'', "''"),
-    );
-
-    on_event(Event::Log("Recherche des mises à jour Windows…".into()));
-    let mut child = match powershell(&script).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
-        Ok(child) => child,
+    // L'interruption est signalée au script par un événement nommé, vérifié avant chaque mise à
+    // jour. Contrairement à un fichier dans %TEMP% (modifiable sans droits administrateur, où un
+    // lien symbolique aurait détourné notre écriture), l'événement créé par notre processus élevé
+    // n'est accessible qu'aux administrateurs.
+    let event_name = format!(r"Local\WingetUpgraded-WU-Cancel-{}", std::process::id());
+    let cancel_event = match CancelEvent::create(&event_name) {
+        Ok(event) => Arc::new(event),
         Err(e) => {
-            fail_all(&mut on_event, &format!("Impossible de lancer PowerShell : {e}"));
+            fail_all(&mut on_event, &e);
             return;
         }
     };
 
-    // L'interruption est signalée au script par un fichier, vérifié avant chaque mise à jour.
+    let ids: Vec<&str> = updates.iter().map(|u| u.id.as_str()).filter(|id| is_update_id(id)).collect();
+    let script = format!(
+        "$ids = @({})\n$cancelEvent = '{event_name}'\n{INSTALL_SCRIPT}",
+        ids.iter().map(|id| format!("'{id}'")).collect::<Vec<_>>().join(","),
+    );
+
+    on_event(Event::Log("Recherche des mises à jour Windows…".into()));
+    let spawned = powershell(&script).and_then(|mut cmd| {
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Impossible de lancer PowerShell : {e}"))
+    });
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            fail_all(&mut on_event, &e);
+            return;
+        }
+    };
+
     let done = Arc::new(AtomicBool::new(false));
     let watcher = {
-        let (done, cancel, file) = (done.clone(), cancel.clone(), cancel_file.clone());
+        let (done, cancel, event) = (done.clone(), cancel.clone(), cancel_event.clone());
         thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 if cancel.load(Ordering::SeqCst) {
-                    let _ = std::fs::write(&file, b"");
+                    event.set();
                     break;
                 }
                 thread::sleep(Duration::from_millis(300));
@@ -333,7 +346,34 @@ pub fn install(updates: &[Package], cancel: &Arc<AtomicBool>, mut on_event: impl
 
     done.store(true, Ordering::SeqCst);
     let _ = watcher.join();
-    let _ = std::fs::remove_file(&cancel_file);
+}
+
+/// Événement Windows nommé, à réinitialisation manuelle, signalant l'interruption au script.
+struct CancelEvent(OwnedHandle);
+
+impl CancelEvent {
+    fn create(name: &str) -> Result<Self, String> {
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let handle = CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr());
+            if handle.is_null() {
+                return Err(format!("Impossible de créer l'événement d'interruption (erreur {})", GetLastError()));
+            }
+            let event = Self(OwnedHandle::from_raw_handle(handle));
+            // Un objet portant déjà ce nom n'est pas le nôtre : on ne s'y fie pas.
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                return Err("Événement d'interruption déjà utilisé par un autre processus".into());
+            }
+            Ok(event)
+        }
+    }
+
+    fn set(&self) {
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.0.as_raw_handle()) };
+    }
 }
 
 #[cfg(test)]
@@ -371,6 +411,25 @@ mod tests {
         let (ups, err) = parse_list_output("ERR\t80072EE7\tNo such host\r\n");
         assert!(ups.is_empty());
         assert_eq!(err.unwrap(), "serveur Windows Update injoignable (0x80072EE7)");
+    }
+
+    /// Le script PowerShell voit l'événement d'interruption, et son déclenchement.
+    #[test]
+    fn cancel_event_reaches_powershell() {
+        let name = format!(r"Local\WingetUpgraded-Test-{}", std::process::id());
+        let event = CancelEvent::create(&name).expect("création de l'événement");
+        assert!(CancelEvent::create(&name).is_err(), "un nom déjà pris doit être refusé");
+        let wait = || {
+            let out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("[Threading.EventWaitHandle]::OpenExisting('{name}').WaitOne(0)"))
+                .output()
+                .expect("powershell");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(wait(), "False");
+        event.set();
+        assert_eq!(wait(), "True");
     }
 
     /// Test sur la machine réelle : `cargo test -- --ignored --nocapture`.

@@ -1188,9 +1188,13 @@ pub fn activate_existing() -> bool {
 
 /// Redémarre l'ordinateur (après un court délai laissé aux applications pour se fermer).
 fn restart_computer(hwnd: HWND) {
-    let shutdown = std::env::var_os("SystemRoot")
-        .map(|root| std::path::Path::new(&root).join(r"System32\shutdown.exe"))
-        .unwrap_or_else(|| "shutdown.exe".into());
+    let shutdown = match elevation::system_exe("shutdown.exe") {
+        Ok(path) => path,
+        Err(e) => {
+            message_box(hwnd, &format!("Impossible de redémarrer : {e}"), MB_ICONERROR | MB_OK);
+            return;
+        }
+    };
     let mut cmd = std::process::Command::new(shutdown);
     cmd.args(["/r", "/t", "10", "/d", "p:2:17"]);
     {

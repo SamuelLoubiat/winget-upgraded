@@ -3,9 +3,10 @@
 //! Si l'application tourne en administrateur, les processus `winget` qu'elle lance héritent de
 //! ces droits : les installateurs ne déclenchent alors plus de demande UAC chacun de leur côté.
 
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::PathBuf;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, WAIT_OBJECT_0};
@@ -13,6 +14,7 @@ use windows_sys::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
     TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, TokenPrimary,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CreateProcessWithTokenW, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcess,
     OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESHOWWINDOW,
@@ -49,6 +51,23 @@ pub fn is_elevated() -> bool {
         CloseHandle(token);
         ok != 0 && elevation.TokenIsElevated != 0
     }
+}
+
+/// Chemin d'un programme de Windows, relatif au dossier `System32`.
+///
+/// Le dossier est demandé à Windows, et non lu dans la variable `SystemRoot` ou cherché dans le
+/// PATH : l'utilisateur peut redéfinir les deux sans droits administrateur, et l'application,
+/// elle, tourne en administrateur.
+pub fn system_exe(relative: &str) -> Result<PathBuf, String> {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 {
+        return Err(last_error("GetSystemDirectoryW"));
+    }
+    if len >= buf.len() {
+        return Err("GetSystemDirectoryW : chemin trop long".into());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buf[..len])).join(relative))
 }
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
