@@ -4,6 +4,8 @@
 use std::mem::size_of;
 use std::ptr::null_mut;
 
+use crate::win::wide;
+
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{LIM_SMALL, LoadIconMetric};
@@ -88,7 +90,6 @@ pub fn notify(hwnd: HWND, title: &str, text: &str) {
 
 /// Affiche le menu contextuel de l'icône ; le choix arrive en `WM_COMMAND`.
 pub fn show_menu(hwnd: HWND, can_refresh: bool) {
-    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let (open, refresh, quit) = (wide("Ouvrir"), wide("Rechercher les mises à jour"), wide("Quitter"));
     unsafe {
         let menu = CreatePopupMenu();

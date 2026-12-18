@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
 
+use crate::win::{from_wide, hide_console, wide};
+
 use unicode_width::UnicodeWidthChar;
 
 /// Origine d'une mise à jour.
@@ -143,26 +145,10 @@ fn program_files() -> Option<PathBuf> {
     (hr == 0).then(|| from_wide(&buf))
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// Chaîne UTF-16 terminée par un zéro vers un chemin.
-fn from_wide(buf: &[u16]) -> PathBuf {
-    use std::os::windows::ffi::OsStringExt;
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]))
-}
-
 /// Crée une commande `winget` qui n'ouvre pas de fenêtre console.
 fn winget_command() -> Result<Command, String> {
     let mut cmd = Command::new(winget_exe()?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    hide_console(&mut cmd);
     Ok(cmd)
 }
 

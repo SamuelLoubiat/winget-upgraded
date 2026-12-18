@@ -5,6 +5,7 @@ mod elevation;
 mod theme;
 mod tray;
 mod ui;
+mod win;
 mod windows_update;
 mod winget;
 
@@ -40,8 +41,7 @@ fn main() {
     // Sans `--show`, seule l'icône de la zone de notification apparaît.
     if let Err(e) = ui::run(elevated, has_arg(ui::SHOW_ARG)) {
         // Sans console, une erreur au démarrage doit être affichée dans une boîte de dialogue.
-        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (text, title) = (wide(&format!("Erreur : {e}")), wide("Winget Upgraded"));
+        let (text, title) = (win::wide(format!("Erreur : {e}")), win::wide("Winget Upgraded"));
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
                 std::ptr::null_mut(),

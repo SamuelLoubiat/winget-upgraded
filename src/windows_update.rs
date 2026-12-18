@@ -93,12 +93,7 @@ fn powershell(script: &str) -> Result<Command, String> {
         "-EncodedCommand",
         &base64(&utf16),
     ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    crate::win::hide_console(&mut cmd);
     cmd.stdin(Stdio::null());
     Ok(cmd)
 }
@@ -383,9 +378,9 @@ impl CancelEvent {
         use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
         use windows_sys::Win32::System::Threading::CreateEventW;
 
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let name = crate::win::wide(name);
         unsafe {
-            let handle = CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr());
+            let handle = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
             if handle.is_null() {
                 return Err(format!(
                     "Impossible de créer l'événement d'interruption (erreur {})",

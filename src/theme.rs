@@ -1,9 +1,10 @@
 //! Thème de Windows : mode clair / sombre et couleur d'accent de l'utilisateur.
 
 use std::ffi::c_void;
-use std::iter::once;
 use std::mem::size_of;
 use std::ptr::null_mut;
+
+use crate::win::wide;
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -18,10 +19,6 @@ use windows_sys::Win32::UI::Controls::SetWindowTheme;
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(once(0)).collect()
 }
 
 fn read_registry(key: &str, value: &str, flags: REG_ROUTINE_FLAGS, buf: &mut [u8]) -> Option<usize> {

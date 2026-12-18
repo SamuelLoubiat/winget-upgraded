@@ -3,11 +3,11 @@
 //! Si l'application tourne en administrateur, les processus `winget` qu'elle lance héritent de
 //! ces droits : les installateurs ne déclenchent alors plus de demande UAC chacun de leur côté.
 
-use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::ptr;
+
+use crate::win::{from_wide, wide};
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::{
@@ -67,11 +67,7 @@ pub fn system_exe(relative: &str) -> Result<PathBuf, String> {
     if len >= buf.len() {
         return Err("GetSystemDirectoryW : chemin trop long".into());
     }
-    Ok(PathBuf::from(OsString::from_wide(&buf[..len])).join(relative))
-}
-
-fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
-    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+    Ok(from_wide(&buf[..len]).join(relative))
 }
 
 /// Relance l'application en administrateur (une seule demande UAC).

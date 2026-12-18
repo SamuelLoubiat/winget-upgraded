@@ -6,7 +6,6 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::iter::once;
 use std::mem::{size_of, zeroed};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
@@ -27,6 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::elevation;
 use crate::theme::{self, Theme};
 use crate::tray;
+use crate::win::{self, wide};
 use crate::windows_update;
 use crate::winget::{self, Kind, Package};
 
@@ -151,10 +151,6 @@ enum Msg {
     /// Nouveau statut de la mise à jour de clé donnée (`Package::key`).
     Status(String, Status),
     UpgradeFinished,
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(once(0)).collect()
 }
 
 /// Texte d'une panique rattrapée (le message passé à `panic!`, s'il y en a un).
@@ -892,7 +888,7 @@ impl App {
             }
             let len = GetWindowTextLengthW(self.c.log) as WPARAM;
             SendMessageW(self.c.log, EM_SETSEL, len, len as LPARAM);
-            let text = wide(&format!("{line}\r\n"));
+            let text = wide(format!("{line}\r\n"));
             SendMessageW(self.c.log, EM_REPLACESEL, 0, text.as_ptr() as LPARAM);
         }
     }
@@ -1345,10 +1341,7 @@ fn restart_computer(hwnd: HWND) {
     };
     let mut cmd = std::process::Command::new(shutdown);
     cmd.args(["/r", "/t", "10", "/d", "p:2:17"]);
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    win::hide_console(&mut cmd);
     if let Err(e) = cmd.spawn() {
         message_box(hwnd, &format!("Impossible de redémarrer : {e}"), MB_ICONERROR | MB_OK);
     }
