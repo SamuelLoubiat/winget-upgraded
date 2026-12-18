@@ -1,6 +1,6 @@
 [package]
 name = "winget-upgraded"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.88"
 description = "Lightweight Windows tray app to review and install winget upgrades and Windows Updates"

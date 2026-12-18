@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.3 - 2026-12-18
+
+### Fixes
+- Allow only one instance per Windows session: launching the app twice quickly no longer starts two copies or shows two UAC prompts
+- Run the automatic 6-hour search after upgrades finish instead of skipping it when it fires during an upgrade
+- Track each listed package separately, so a package listed twice no longer shares one checkbox and status
+- Hide packages whose installed version is unknown, as winget does by default: they were offered again after every upgrade
+
+### Refactor
+- Share UTF-16 and console helpers in one module and split the user interface code into smaller files
+
+### Tests
+- Cover winget output in English, names truncated with "…" and names with wide (Chinese/Japanese) characters
+
 ## 0.1.2 - 2026-12-18
 
 ### Fixes
