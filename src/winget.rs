@@ -526,6 +526,67 @@ Discord Discord.Discord 1.0.9270 1.0.9271   winget\r\n";
         assert_eq!(keys, again);
     }
 
+    /// Sortie de winget en anglais : colonnes alignées sur la largeur d'affichage (un caractère
+    /// chinois ou japonais occupe deux colonnes), nom tronqué par « … », tableau des paquets à
+    /// cibler explicitement et ligne finale sur les versions inconnues.
+    const SAMPLE_EN: &str = concat!(
+        "\r   - \r   \\ \rName                                    Id                            Version        Available      Source\r\n",
+        "----------------------------------------------------------------------------------------------------------------\r\n",
+        "Git                                     Git.Git                       2.56.1         2.56.1.2       winget\r\n",
+        "Microsoft Visual C++ 2015-2022 Redist…  Microsoft.VCRedist.2015+.x64  14.38.33135.0  14.42.34433.0  winget\r\n",
+        "微信 WeChat                             Tencent.WeChat                3.9.12         4.0.1          winget\r\n",
+        "日本語アプリ                            Example.JapaneseApp           1.0            1.1            winget\r\n",
+        "4 upgrades available.\r\n",
+        "\r\n",
+        "The following packages have an upgrade available, but require explicit targeting for upgrade:\r\n",
+        "Name    Id              Version  Available Source\r\n",
+        "-------------------------------------------------------\r\n",
+        "Discord Discord.Discord 1.0.9270 1.0.9271  winget\r\n",
+        "1 package(s) have version numbers that cannot be determined. Use --include-unknown to see all results.\r\n",
+    );
+
+    #[test]
+    fn parses_english_output() {
+        let pkgs = parse_upgrade_output(SAMPLE_EN);
+        let ids: Vec<&str> = pkgs.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "Git.Git",
+                "Microsoft.VCRedist.2015+.x64",
+                "Tencent.WeChat",
+                "Example.JapaneseApp",
+                "Discord.Discord"
+            ]
+        );
+        assert_eq!(pkgs[0].available, "2.56.1.2");
+        assert!(pkgs.iter().take(4).all(|p| !p.explicit));
+        assert!(pkgs[4].explicit);
+    }
+
+    /// Un nom tronqué par winget (« … ») garde l'ID et les versions intacts.
+    #[test]
+    fn truncated_name_keeps_other_columns() {
+        let p = &parse_upgrade_output(SAMPLE_EN)[1];
+        assert_eq!(p.name, "Microsoft Visual C++ 2015-2022 Redist…");
+        assert_eq!(p.id, "Microsoft.VCRedist.2015+.x64");
+        assert_eq!(p.version, "14.38.33135.0");
+        assert_eq!(p.available, "14.42.34433.0");
+        assert_eq!(p.source, "winget");
+    }
+
+    /// Les caractères larges (deux colonnes) ne décalent pas les colonnes suivantes.
+    #[test]
+    fn wide_characters_keep_columns_aligned() {
+        let pkgs = parse_upgrade_output(SAMPLE_EN);
+        assert_eq!(pkgs[2].name, "微信 WeChat");
+        assert_eq!(pkgs[2].version, "3.9.12");
+        assert_eq!(pkgs[2].available, "4.0.1");
+        assert_eq!(pkgs[3].name, "日本語アプリ");
+        assert_eq!(pkgs[3].id, "Example.JapaneseApp");
+        assert_eq!(pkgs[3].available, "1.1");
+    }
+
     #[test]
     fn empty_output() {
         assert!(parse_upgrade_output("Aucun package installé ne correspond.\r\n").is_empty());
